@@ -17,6 +17,8 @@ jobs:
         run: bash -n ratsweepr.sh
       - name: No process substitution / dev-fd dependence (CageFS hosts have no /dev/fd)
         run: make check-nofd
+      - name: Suppression-classifier and YARA-fallback regression corpus
+        run: ./ratsweepr.sh selftest
       - name: cache_age_secs smoke test (catches GNU-vs-BSD stat bugs)
         run: |
           awk '/^cache_age_secs\(\) \{/,/^\}/' ratsweepr.sh > /tmp/cas.sh
@@ -44,6 +46,8 @@ jobs:
           [ "$fail" = "0" ] && echo "cache_age_secs smoke test OK" || exit 1
       - name: ratsweepr.yar matches the bundled heredoc
         run: make yara-sync
+      - name: ratsweepr-sigs.conf matches the embedded patterns
+        run: make check-sigs-sync
       - name: Tag mirrors RS_VERSION
         if: startsWith(github.ref, 'refs/tags/v')
         run: |

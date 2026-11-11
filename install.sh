@@ -14,8 +14,26 @@ set -euo pipefail
 # GitHub release-asset base URL. Override with RS_REPO_URL to point at a
 # fork or a different release host.
 REPO_URL="${RS_REPO_URL:-https://github.com/alltrad3s/ratsweepr-free/releases/download}"
-REF="${1:-v2.9.17-free}"               # tag (recommended) or commit
+REF="${1:-}"                           # tag (recommended) or commit
 WANT_SHA="${2:-}"
+
+# RATSWEEPR-013/R7: the comment above always claimed "TAG defaults to the
+# current release tag", but the code actually hardcoded one specific past
+# tag (v2.9.17-free) - every release after that one left this installer
+# silently fetching a stale, superseded version by default. With no TAG
+# argument, resolve GitHub's own "latest release" redirect instead; only
+# fall back to a hardcoded tag (bumped at release time, same as before) if
+# that lookup fails for any reason (offline, rate-limited, GitHub down).
+if [ -z "$REF" ]; then
+    latest_url="${REPO_URL%/releases/download}/releases/latest"
+    # No "-L": a bare (unfollowed) request to .../releases/latest gets back
+    # ONE 302 whose Location header IS the tag, which -w '%{redirect_url}'
+    # reports without curl ever following it. "|| true" keeps a network
+    # hiccup here from tripping this script's own "set -e" and aborting
+    # the whole install over what is just a fallback-worthy lookup.
+    REF="$(curl -fsS -o /dev/null -w '%{redirect_url}' "$latest_url" 2>/dev/null | sed -n 's#.*/tag/##p')" || true
+    REF="${REF:-v2.9.31-free}"
+fi
 
 case "$REPO_URL" in
     http*://*) ;;

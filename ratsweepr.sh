@@ -17,7 +17,8 @@
 #                      heuristic pattern file you can host & sign yourself.
 #
 #  Requirements (all standard on shared hosts, none need root):
-#    bash 4+, coreutils (md5sum, sort, comm), grep, awk, sed, find,
+#    bash 3.2+ (macOS/BSD and GNU/Linux - no associative arrays, no
+#    process substitution), coreutils (md5sum, sort, comm), grep, awk, sed, find,
 #    curl or wget, and ideally: php-cli (JSON parsing, WP-CLI),
 #    mysql client (DB scan), openssl (signature verification).
 #
@@ -41,7 +42,7 @@
 set -u
 umask 077
 
-RS_VERSION="2.9.30-free"
+RS_VERSION="2.9.31-free"
 
 # ------------------------------ configuration --------------------------------
 # Everything lives under the invoking user's home; nothing touches system dirs.
@@ -722,9 +723,14 @@ load_signatures() {
     fi
     ALLOWLIST_FILE="$RS_SIG_DIR/allowlist.conf"
 
+    # RATSWEEPR-013/R4: this regex used to capture digits-and-dots only
+    # ([0-9.]*), which truncates the free edition's "X.Y.Z-free" version
+    # string to "X.Y.Z" - never equal to $RS_VERSION, so iocs.conf was
+    # rewritten on every single run. Matches the [^]]* pattern patterns.conf
+    # and allowlist.conf already use above.
     local iocs_bundled_ver=""
     [ -f "$RS_SIG_DIR/iocs.conf" ] && \
-        iocs_bundled_ver="$(sed -n 's/.*\[bundled-version: \([0-9.]*\)\].*/\1/p' "$RS_SIG_DIR/iocs.conf" | head -1)"
+        iocs_bundled_ver="$(sed -n 's/.*\[bundled-version: \([^]]*\)\].*/\1/p' "$RS_SIG_DIR/iocs.conf" | head -1)"
     if [ ! -s "$RS_SIG_DIR/iocs.conf" ] || [ "$iocs_bundled_ver" != "$RS_VERSION" ]; then
         write_default_iocs
     fi
@@ -1052,8 +1058,11 @@ scan_core_checksums() {
 
     info "Verifying WordPress $WPVER core files against api.wordpress.org checksums (locale: $CORE_LOCALE)..."
     if [ "$HAVE_PHP" != "1" ]; then
-        warn "php-cli not found: skipping core checksum verification."
-        report "WARN" "core" "-" "php missing, core checksums skipped"
+        # RATSWEEPR-013/R1: this used to be a bare WARN - core files were
+        # never actually verified, but the run could still print a clean
+        # verdict. check_incomplete makes "php missing" carry the same
+        # weight as every other core-checksums failure path below it.
+        check_incomplete "core-checksums" "php-cli not found - core checksums skipped entirely this run"
         return
     fi
     local js="$RS_CACHE/core-$WPVER-$CORE_LOCALE.json"
@@ -1301,18 +1310,26 @@ scan_plugin_header_mismatch() {
         [ -d "$plugdir" ] || continue
         slug="$(basename "$plugdir")"
         mainfile=""
+        local mainfile_norm
         for f in "$plugdir"*.php; do
             [ -f "$f" ] || continue
-            grep -qiE '^[[:space:]*/]*Plugin Name:' "$f" 2>/dev/null || continue
+            # RATSWEEPR-013/R6: through _rs_crlf2lf - all of this
+            # function's header-field matches are "^"-anchored, so a
+            # bare-CR main file would otherwise be invisible to every
+            # single one of them (the whole plugin silently skipped, not
+            # wrongly cleared - no finding exists yet to downgrade).
+            mainfile_norm="$(rs_tmp plugin-header-norm)"
+            _rs_crlf2lf "$f" > "$mainfile_norm"
+            grep -qiE '^[[:space:]*/]*Plugin Name:' "$mainfile_norm" 2>/dev/null || continue
             mainfile="$f"; break
         done
         [ -n "$mainfile" ] || continue
 
-        line="$(grep -iE '^[[:space:]*/]*Plugin Name:' "$mainfile" | head -1)"
+        line="$(grep -iE '^[[:space:]*/]*Plugin Name:' "$mainfile_norm" | head -1)"
         name="$(printf '%s' "${line#*:}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
-        line="$(grep -iE '^[[:space:]*/]*Text Domain:' "$mainfile" | head -1)"
+        line="$(grep -iE '^[[:space:]*/]*Text Domain:' "$mainfile_norm" | head -1)"
         textdomain="$(printf '%s' "${line#*:}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
-        line="$(grep -iE '^[[:space:]*/]*Author:' "$mainfile" | head -1)"
+        line="$(grep -iE '^[[:space:]*/]*Author:' "$mainfile_norm" | head -1)"
         author="$(printf '%s' "${line#*:}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
 
         hits=0; detail=""
@@ -1378,7 +1395,10 @@ scan_plugin_checksums() {
     info "Verifying plugins against downloads.wordpress.org plugin-checksums..."
     [ -d "$WPROOT/wp-content/plugins" ] || return
     if [ "$HAVE_PHP" != "1" ]; then
-        warn "php-cli not found: skipping plugin checksum verification."
+        # RATSWEEPR-013/R1: was a bare WARN with no report() call at all -
+        # every installed plugin went completely unverified and the run
+        # could still print a clean verdict.
+        check_incomplete "plugin-checksums" "php-cli not found - plugin checksum verification skipped entirely this run"
         return
     fi
     local plugdir slug ver mainfile js manifest
@@ -1527,7 +1547,10 @@ wpconfig_flagged_lines() { # emits CATEGORY<TAB>LINENO<TAB>CODE for every flagge
     local raw lnum lcontent
     # rogue require/include of anything that isn't the normal wp-settings/ABSPATH bootstrap
     local wcrogue; wcrogue="$(rs_tmp wpconfig-rogue)"
-    grep -nE "^[[:space:]]*(require|include)(_once)?[[:space:]]*[('\"]" "$wc" 2>/dev/null \
+    # RATSWEEPR-013/R6: through _rs_crlf2lf - the "^"-anchored require/
+    # include match only ever finds something at the START of a line, and a
+    # bare-CR wp-config.php has no "\n" at all for grep to split lines on.
+    _rs_crlf2lf "$wc" | grep -nE "^[[:space:]]*(require|include)(_once)?[[:space:]]*[('\"]" \
         | grep -viE 'wp-settings\.php|ABSPATH|dirname\(__FILE__\)|__DIR__' > "$wcrogue"
     while IFS= read -r raw; do
         [ -n "$raw" ] || continue
@@ -1542,7 +1565,11 @@ wpconfig_flagged_lines() { # emits CATEGORY<TAB>LINENO<TAB>CODE for every flagge
     # of these outside the normal WordPress boilerplate is category
     # wp-config-injection, HIGH.
     local wcinject; wcinject="$(rs_tmp wpconfig-inject)"
-    grep -nE 'eval\s*\(|base64_decode\s*\(|gzinflate\s*\(|\$_(GET|POST|REQUEST|COOKIE)\[|assert\s*\(|create_function\s*\(|HTTP_USER_AGENT|Googlebot|file_get_contents\s*\(\s*"http|file_get_contents\s*\(\s*'"'"'http|curl_(init|exec|setopt)\s*\(' "$wc" 2>/dev/null > "$wcinject"
+    # RATSWEEPR-013/R6: through _rs_crlf2lf for the same reason as above -
+    # this particular pattern has no "^" anchor so a bare-CR file wouldn't
+    # actually hide a match from it, but every line-based reader in this
+    # script now goes through the same normalized view for consistency.
+    _rs_crlf2lf "$wc" | grep -nE 'eval\s*\(|base64_decode\s*\(|gzinflate\s*\(|\$_(GET|POST|REQUEST|COOKIE)\[|assert\s*\(|create_function\s*\(|HTTP_USER_AGENT|Googlebot|file_get_contents\s*\(\s*"http|file_get_contents\s*\(\s*'"'"'http|curl_(init|exec|setopt)\s*\(' > "$wcinject"
     while IFS= read -r raw; do
         [ -n "$raw" ] || continue
         lnum="${raw%%:*}"; lcontent="${raw#*:}"
@@ -1597,6 +1624,25 @@ EOF
     say "=========================================================================="
     say "Edit wp-config.php by hand and remove only the flagged line(s) above."
     say "Then re-run: ratsweepr.sh scan"
+}
+
+# _rs_crlf2lf FILE: streams FILE's bytes to stdout with every bare "\r"
+# (including the "\r" half of a "\r\n" pair) turned into "\n". RATSWEEPR-012
+# fixed this for the suppression-shape gates (_rs_raw_phptag_shape_ok,
+# _rs_dataonly_has_long_line, _rs_dataonly_tokenize) because PHP itself ends
+# a "//"/"#" line comment at a bare "\r" exactly like "\n"; a bare-CR file
+# has no "\n" at all, so grep -n/awk/tail all see the WHOLE FILE as one
+# "line" by default, hiding content from anything that reasons about line
+# boundaries. RATSWEEPR-013/R6 routes the DETECTION-only checks with the
+# same blind spot (wp-config's rogue-include grep, the plugin-header
+# parser, the payload-container long-line check, and
+# _rs_is_appended_after_class) through this same helper - none of them ever
+# downgrade an existing finding, so a bare-CR file could only ever make
+# them MISS a detection, never wrongly clear one, but closing the gap is
+# cheap and keeps every line-based reader in this script behaving the same
+# way. A CRLF file normalizes to one harmless blank line per real line.
+_rs_crlf2lf() {
+    tr '\r' '\n' < "$1" 2>/dev/null
 }
 
 # _rs_raw_phptag_shape_ok FILE (RATSWEEPR-011/R1): true only if, on the RAW
@@ -2094,7 +2140,12 @@ scan_payload_containers() {
         fi
 
         local longline
-        longline="$(LC_ALL=C awk '{ if (length($0) > 50000) { print; exit } }' "$f" 2>/dev/null)"
+        # RATSWEEPR-013/R6: through _rs_crlf2lf - a bare-CR file has no
+        # "\n" at all, so this would otherwise see the WHOLE FILE as one
+        # awk record and its length wouldn't mean "longest single line"
+        # any more (same root cause RATSWEEPR-012 fixed for the data-only
+        # tokenizer's identical 20KB check).
+        longline="$(_rs_crlf2lf "$f" | LC_ALL=C awk '{ if (length($0) > 50000) { print; exit } }' 2>/dev/null)"
         if [ -n "$longline" ]; then
             case "$longline" in
                 H4sI*)
@@ -2449,12 +2500,21 @@ scan_external_script_enqueue() {
 # class_exists check).
 _rs_is_appended_after_class() {
     local f="$1" lastbrace total after tailhooks
-    lastbrace="$(grep -nE '^\}' "$f" 2>/dev/null | tail -1 | cut -d: -f1)"
+    # RATSWEEPR-013/R6: all three reads (grep -nE/wc -l/tail -n) operate on
+    # ONE normalized copy through _rs_crlf2lf, not the raw file - a bare-CR
+    # file has no "\n" at all, so grep's "^}" line-start anchor and "wc -l"'s
+    # line count would otherwise see the whole file as a single "line" and
+    # this check would silently never fire (a missed catch, not a wrongly-
+    # cleared verdict - this function only ever adds a finding on top of a
+    # baseline, never downgrades one).
+    local normf; normf="$(rs_tmp appended-after-class-norm)"
+    _rs_crlf2lf "$f" > "$normf"
+    lastbrace="$(grep -nE '^\}' "$normf" 2>/dev/null | tail -1 | cut -d: -f1)"
     [ -n "$lastbrace" ] || return 1
-    total="$(wc -l < "$f" 2>/dev/null | tr -d ' ')"
+    total="$(wc -l < "$normf" 2>/dev/null | tr -d ' ')"
     after=$((total - lastbrace))
     [ "$after" -gt 40 ] 2>/dev/null || return 1
-    tailhooks="$(tail -n "$after" "$f" 2>/dev/null | grep -cE '^[[:space:]]*(add_action|add_filter)[[:space:]]*\(')"
+    tailhooks="$(tail -n "$after" "$normf" 2>/dev/null | grep -cE '^[[:space:]]*(add_action|add_filter)[[:space:]]*\(')"
     [ "$tailhooks" -gt 10 ] 2>/dev/null
 }
 
@@ -3367,6 +3427,17 @@ rule RS_js_loader_injection_structural {
 RSYARA
 }
 
+# _rs_yara_meta_severities RULEFILE -> "RULE<TAB>SEV" lines, one per rule
+# that declares a meta: severity field (RATSWEEPR-013/R3) - "MEDIUM" is
+# normalized to this script's own "MED" vocabulary.
+_rs_yara_meta_severities() {
+    awk '
+    /^[[:space:]]*rule[[:space:]]+/ { rule=$2; sub(/[^a-zA-Z0-9_].*/,"",rule); sev="" }
+    /severity[[:space:]]*=/ { s=$0; sub(/.*severity[[:space:]]*=[[:space:]]*"/,"",s); sub(/".*/,"",s); sev=s }
+    /^[[:space:]]*\}/ { if (rule!="" && sev!="") { print rule "\t" sev; rule="" } }
+    ' "$1" 2>/dev/null
+}
+
 scan_yara() {
     local rulesdir="$RS_SIG_DIR/yara"
     mkdir -p "$rulesdir"
@@ -3418,9 +3489,46 @@ scan_yara() {
     fi
 
     local total_rules=0 rf
+    local sevfile; sevfile="$(rs_tmp yara-sevfile)"; : > "$sevfile"
     for rf in "${rulefiles[@]}"; do
         total_rules=$((total_rules + $(grep -c '^rule ' "$rf" 2>/dev/null || echo 0)))
+        _rs_yara_meta_severities "$rf" >> "$sevfile"
     done
+
+    # RATSWEEPR-013/R2: an HONEST coverage line - when running on the built-in
+    # matcher (no real engine), say exactly how many of the bundled rules it
+    # will actually evaluate natively, how many only via one of the explicit
+    # scan_*_grep_fallback functions (which run unconditionally, listed
+    # below), and name any that are covered by NEITHER - those genuinely
+    # never ran this scan. A real engine always evaluates every rule
+    # correctly, so this breakdown is skipped entirely when one is present.
+    if [ -z "$YARA_ENGINE" ]; then
+        local nativecnt=0 fbcnt=0 nevercnt=0 neverlist="" rname rstatus
+        # RATSWEEPR-013/R2: every rule name with an unconditional
+        # scan_*_grep_fallback function (9 from before this ticket + 17
+        # added by it) - kept as one shell case pattern so it can't drift
+        # from the functions themselves without a visible diff here too.
+        for rf in "${rulefiles[@]}"; do
+            local covfile; covfile="$(rs_tmp yara-covfile)"
+            _rs_yara_native_coverage "$rf" > "$covfile"
+            while IFS=$'\t' read -r rname rstatus; do
+                [ -n "$rname" ] || continue
+                if [ "$rstatus" = "native" ]; then
+                    nativecnt=$((nativecnt+1))
+                else
+                    case "$rname" in
+                        RS_hardcoded_secret_gated_exec|RS_updraftcentral_oct2026_backdoor|RS_rankmath_pro_supplychain_oct2026|RS_updraftcentral_variant2_oct2026_backdoor|RS_option_js_injector_wp_head|RS_rest_backdoor_keyed_open_route|RS_compress_zlib_stream_include|RS_compress_zlib_stream_bare_MED|RS_js_loader_injection_structural|RS_self_hiding_plugin|RS_php_in_disguise|RS_command_exec_fallback_chain|RS_globals_flood_backdoor|RS_header_dynamic_call_backdoor|RS_cookie_dynamic_include_backdoor|RS_cookie_rot13_base64_dropper|RS_header_file_dropper|RS_pack_obfuscated_shell|RS_php_file_manager|RS_injected_js_executor|RS_malicious_htaccess_lockout|RS_url_key_admin_login_backdoor|RS_fake_cache_proxy_gateway|RS_goto_obfuscated_malware|RS_self_bootstrapping_backdoor|RS_cookie_reassembled_superglobal_eval)
+                            fbcnt=$((fbcnt+1)) ;;
+                        *) nevercnt=$((nevercnt+1)); neverlist="$neverlist $rname" ;;
+                    esac
+                fi
+            done < "$covfile"
+        done
+        info "Built-in matcher coverage: $nativecnt/$total_rules rule(s) native, $fbcnt/$total_rules via an explicit grep fallback, $nevercnt/$total_rules not covered at all${neverlist:+ (${neverlist# })}"
+        if [ "$nevercnt" -gt 0 ] 2>/dev/null; then
+            check_incomplete "yara-coverage" "built-in matcher: $nevercnt rule(s) have no native support and no grep fallback, so they did not run this scan:${neverlist}"
+        fi
+    fi
     info "Running YARA scan: $total_rules rules via $engine_desc ..."
 
     local nmatch=0 rel
@@ -3441,7 +3549,16 @@ scan_yara() {
             local rule
             while IFS= read -r rule; do
                 [ -n "$rule" ] || continue
-                local sev="HIGH"; case "$rule" in *uploader*|*_MEDIUM*|*_MED*) sev="MED";; esac
+                # RATSWEEPR-013/R3: severity comes from the rule's OWN
+                # meta: severity field when it declares one (every bundled
+                # rule does) - the name-based guess below only ever fires
+                # for a rule with no meta severity at all (e.g. one pulled
+                # in via RS_YARA_RULES/RS_RULES_URL that doesn't set one).
+                local sev; sev="$(awk -F'\t' -v R="$rule" '$1==R{print $2; exit}' "$sevfile")"
+                case "$sev" in MEDIUM) sev="MED";; esac
+                if [ -z "$sev" ]; then
+                    sev="HIGH"; case "$rule" in *uploader*|*_MEDIUM*|*_MED*) sev="MED";; esac
+                fi
                 allowpath_check "$rel" && sev="INFO"
                 # Backdoor rules are never suppressed by allowlists - a planted backdoor
                 # inside a trusted-looking vendor path (e.g. a host's own mu-plugins
@@ -3476,8 +3593,13 @@ scan_yara() {
 
 # ensure_yara_engine: sets YARA_ENGINE (path) and YARA_ENGINE_KIND (yara|yara-x),
 # or leaves YARA_ENGINE empty to use the built-in matcher.
+# RATSWEEPR-013/R2: RS_FORCE_NATIVE=1 skips engine detection entirely, even
+# when a real yara/yara-x binary is installed - lets selftest (and anyone on
+# a machine with a real engine) exercise the built-in matcher + grep
+# fallbacks on demand instead of only ever on hosts that happen to lack one.
 ensure_yara_engine() {
     YARA_ENGINE=""; YARA_ENGINE_KIND=""
+    if [ "${RS_FORCE_NATIVE:-0}" = "1" ]; then return; fi
     if have yara; then YARA_ENGINE="yara"; YARA_ENGINE_KIND="yara"; return; fi
     if [ -x "$RS_BIN/yr" ]; then YARA_ENGINE="$RS_BIN/yr"; YARA_ENGINE_KIND="yara-x"; return; fi
     # Path A: one-time download of the static yara-x CLI (opt out: RS_NO_ENGINE_DL=1).
@@ -3514,6 +3636,14 @@ ensure_yara_engine() {
 # native_yara: minimal YARA-subset matcher (strings + regex + any/all-of-them),
 # used when no engine binary is available. Rules with positional/module/complex
 # conditions are skipped (only a real engine evaluates those faithfully).
+# RATSWEEPR-013/R2: the skip test below and _rs_yara_native_coverage()'s
+# below it MUST stay byte-for-byte identical - kept as two literal /regex/
+# patterns (not a shared shell variable fed in via -v) because real BSD/
+# macOS awk ("the one true awk", not gawk) fails with "illegal primary in
+# regular expression" compiling a backslash-escaped pattern like "in \("
+# from a STRING at runtime, even though the exact same text works fine as
+# a regex LITERAL written directly in the program - confirmed on macOS's
+# /usr/bin/awk (bwk awk 20200816) while developing this.
 native_yara() {
     local rulefile="$1" target="$2"
     awk -v TARGET="$target" '
@@ -3544,6 +3674,38 @@ native_yara() {
                 }
                 if ((allof && matched==nstr) || (!allof && matched>0)) print rule
             }
+        }
+        incond=0; reset(); next
+    }
+    ' "$rulefile"
+}
+
+# _rs_yara_native_coverage RULEFILE -> one line per rule: "RULE<TAB>native" if
+# native_yara() will attempt to evaluate it, "RULE<TAB>skipped" if its
+# condition/string-type skip logic bails on it - pure introspection, no
+# target file involved. The skip test here MUST stay identical to
+# native_yara()'s own (see the comment above it for why this is a literal
+# regex, not a shared variable).
+_rs_yara_native_coverage() {
+    local rulefile="$1"
+    awk '
+    function reset(){ rule=""; nstr=0; skip=0; condtext="" }
+    /^[[:space:]]*rule[[:space:]]+/ { reset(); rule=$2; sub(/[^a-zA-Z0-9_].*/,"",rule); next }
+    /^[[:space:]]*\$[a-zA-Z0-9_]*[[:space:]]*=/ {
+        line=$0; val=line
+        sub(/^[[:space:]]*\$[a-zA-Z0-9_]*[[:space:]]*=[[:space:]]*/,"",val)
+        gsub(/[[:space:]]+(nocase|wide|ascii|fullword).*$/,"",val)
+        if (val ~ /^".*"/) { nstr++ }
+        else if (val ~ /^\/.*\//) { nstr++ }
+        else { skip=1 }
+        next
+    }
+    /^[[:space:]]*condition[[:space:]]*:/ { incond=1; condtext=$0; sub(/.*condition[[:space:]]*:/,"",condtext); next }
+    incond && !/^[[:space:]]*\}/ { condtext=condtext " " $0 }
+    /^[[:space:]]*\}/ {
+        if (rule!="") {
+            bad = (nstr==0) || skip || (condtext ~ /at |in \(|filesize|@|#[a-zA-Z]|# |hash\.|pe\.|math\.|[0-9]+ of | and .* and | or .* and |not /)
+            print rule "\t" (bad ? "skipped" : "native")
         }
         incond=0; reset(); next
     }
@@ -3855,6 +4017,320 @@ scan_compress_zlib_grep_fallback() {
         else
             report "MED" "yara:RS_compress_zlib_stream_bare_MED" "$rel" \
                 "matched YARA rule RS_compress_zlib_stream_bare_MED"
+        fi
+    done < "$PHPLIST"
+}
+
+# ============================================================================
+# RATSWEEPR-013/R2: 17 more rules the built-in matcher's condition-skip
+# regex bails on (two+ "and"s, an "N of (...)" quantifier, a "#" string-
+# count, or a positional "at 0") that had NO grep fallback before this
+# ticket - meaning on any host without a real yara/yara-x binary, these 17
+# rules never ran at all. Each function below is the explicit, unconditional
+# grep-equivalent of one rule's real condition - run regardless of engine
+# presence (same as the 8 pre-existing fallbacks above); finalize_report's
+# existing sev|item|signature dedup collapses a double-hit to one line when
+# a real engine also catches it. ".{1,2}" stands in for an ['"] character
+# class in a few patterns below (1 char for a bare quote, 2 for PHP's own
+# \" escape inside a double-quoted string) - spelling out a literal
+# single-AND-double-quote class in a single-quoted shell string needs an
+# unreadable '"'"' escape dance for no real safety gain.
+# ============================================================================
+
+# RS_self_hiding_plugin: condition "$items or $str or ($hook and $self)" -
+# the hook+self AND inside an OR trips the skip-regex.
+scan_self_hiding_plugin_grep_fallback() {
+    local f rel
+    while IFS= read -r -d '' f; do
+        rel="${f#"$WPROOT"/}"
+        grep -Fxq "$rel" "$VERIFIED" 2>/dev/null && continue
+        if grep -qiE 'unset\s*\([^)]*wp_list_table->items' "$f" 2>/dev/null \
+           || grep -qE 'unset\s*\(\s*\$[a-zA-Z_]+\[.{1,2}[^]]*\.php.{1,2}\s*\]\s*\)' "$f" 2>/dev/null \
+           || { grep -qiE 'add_filter\s*\(\s*.{1,2}all_plugins.{1,2}' "$f" 2>/dev/null \
+                && grep -qiE 'unset\s*\(\s*\$[a-zA-Z_]+\s*\[\s*plugin_basename\s*\(\s*__FILE__' "$f" 2>/dev/null; }; then
+            report "HIGH" "yara:RS_self_hiding_plugin" "$rel" "matched YARA rule RS_self_hiding_plugin"
+        fi
+    done < "$PHPLIST"
+}
+
+# RS_php_in_disguise: "$gif at 0 and $php" - the positional "at 0" anchor
+# trips the skip-regex. First 6 bytes of the file (GIF87a/GIF89a is 6
+# bytes), not a regex match, are the real check for "at 0".
+scan_php_in_disguise_grep_fallback() {
+    local f rel head6
+    while IFS= read -r -d '' f; do
+        rel="${f#"$WPROOT"/}"
+        grep -Fxq "$rel" "$VERIFIED" 2>/dev/null && continue
+        head6="$(dd if="$f" bs=1 count=6 2>/dev/null)"
+        case "$head6" in
+            GIF87a|GIF89a)
+                grep -qF '<?php' "$f" 2>/dev/null \
+                    && report "HIGH" "yara:RS_php_in_disguise" "$rel" "matched YARA rule RS_php_in_disguise" ;;
+        esac
+    done < "$PHPLIST"
+}
+
+# RS_command_exec_fallback_chain: "$df and 2 of ($a,$b,$c,$d)" - the "2 of"
+# quantifier trips the skip-regex; counted here as an explicit tally.
+scan_command_exec_fallback_chain_grep_fallback() {
+    local f rel n
+    while IFS= read -r -d '' f; do
+        rel="${f#"$WPROOT"/}"
+        grep -Fxq "$rel" "$VERIFIED" 2>/dev/null && continue
+        grep -qiF 'disable_functions' "$f" 2>/dev/null || continue
+        n=0
+        grep -qE 'shell_exec\s*\(\s*\$' "$f" 2>/dev/null && n=$((n+1))
+        grep -qE '\bexec\s*\(\s*\$' "$f" 2>/dev/null && n=$((n+1))
+        grep -qE '\bsystem\s*\(\s*\$' "$f" 2>/dev/null && n=$((n+1))
+        grep -qE 'passthru\s*\(\s*\$' "$f" 2>/dev/null && n=$((n+1))
+        [ "$n" -ge 2 ] && report "HIGH" "yara:RS_command_exec_fallback_chain" "$rel" \
+            "matched YARA rule RS_command_exec_fallback_chain"
+    done < "$PHPLIST"
+}
+
+# RS_globals_flood_backdoor: "#g > 50 and $e" - the "#g" string-count trips
+# the skip-regex; "grep -o | wc -l" counts occurrences correctly (RATSWEEPR-
+# 010 lesson: "grep -c" counts matching LINES, not occurrences).
+scan_globals_flood_backdoor_grep_fallback() {
+    local f rel cnt
+    while IFS= read -r -d '' f; do
+        rel="${f#"$WPROOT"/}"
+        grep -Fxq "$rel" "$VERIFIED" 2>/dev/null && continue
+        grep -qiE 'eval\s*\(' "$f" 2>/dev/null || continue
+        cnt="$(grep -oE '\$GLOBALS\s*\[' "$f" 2>/dev/null | wc -l | tr -d ' ')"
+        [ -n "$cnt" ] && [ "$cnt" -gt 50 ] 2>/dev/null \
+            && report "HIGH" "yara:RS_globals_flood_backdoor" "$rel" "matched YARA rule RS_globals_flood_backdoor"
+    done < "$PHPLIST"
+}
+
+# RS_header_dynamic_call_backdoor: "$gah and $hdr and $call" - three ANDed
+# terms trips the skip-regex.
+scan_header_dynamic_call_backdoor_grep_fallback() {
+    local f rel
+    while IFS= read -r -d '' f; do
+        rel="${f#"$WPROOT"/}"
+        grep -Fxq "$rel" "$VERIFIED" 2>/dev/null && continue
+        if grep -qiF 'getallheaders' "$f" 2>/dev/null \
+           && grep -qF '$_HEADERS' "$f" 2>/dev/null \
+           && grep -qE '\$_HEADERS\s*\[[^]]+\]\s*\(' "$f" 2>/dev/null; then
+            report "HIGH" "yara:RS_header_dynamic_call_backdoor" "$rel" \
+                "matched YARA rule RS_header_dynamic_call_backdoor"
+        fi
+    done < "$PHPLIST"
+}
+
+# RS_cookie_dynamic_include_backdoor: "$cook and $dyncall and $inc" - three
+# ANDed terms trips the skip-regex.
+scan_cookie_dynamic_include_backdoor_grep_fallback() {
+    local f rel
+    while IFS= read -r -d '' f; do
+        rel="${f#"$WPROOT"/}"
+        grep -Fxq "$rel" "$VERIFIED" 2>/dev/null && continue
+        if grep -qF '$_COOKIE' "$f" 2>/dev/null \
+           && grep -qE '\$[a-zA-Z_][a-zA-Z0-9_]*\s*\[\s*[0-9]+\s*\]\s*\(' "$f" 2>/dev/null \
+           && grep -qE '\b(include|require|require_once|include_once)\s*\(\s*\$' "$f" 2>/dev/null; then
+            report "HIGH" "yara:RS_cookie_dynamic_include_backdoor" "$rel" \
+                "matched YARA rule RS_cookie_dynamic_include_backdoor"
+        fi
+    done < "$PHPLIST"
+}
+
+# RS_cookie_rot13_base64_dropper: "$chain and $cook and $exec" - three ANDed
+# terms trips the skip-regex.
+scan_cookie_rot13_base64_dropper_grep_fallback() {
+    local f rel
+    while IFS= read -r -d '' f; do
+        rel="${f#"$WPROOT"/}"
+        grep -Fxq "$rel" "$VERIFIED" 2>/dev/null && continue
+        if grep -qiE 'base64_decode\s*\(\s*str_rot13' "$f" 2>/dev/null \
+           && grep -qF '$_COOKIE' "$f" 2>/dev/null \
+           && grep -qiE '\b(require_once|require|include|include_once|fputs|file_put_contents)\b' "$f" 2>/dev/null; then
+            report "HIGH" "yara:RS_cookie_rot13_base64_dropper" "$rel" \
+                "matched YARA rule RS_cookie_rot13_base64_dropper"
+        fi
+    done < "$PHPLIST"
+}
+
+# RS_header_file_dropper: "($trig1 or $trig2) and $write and $inc and $del" -
+# the 3rd+ "and" trips the skip-regex.
+scan_header_file_dropper_grep_fallback() {
+    local f rel
+    while IFS= read -r -d '' f; do
+        rel="${f#"$WPROOT"/}"
+        grep -Fxq "$rel" "$VERIFIED" 2>/dev/null && continue
+        { grep -qiF 'getallheaders' "$f" 2>/dev/null || grep -qF '$_HEADERS' "$f" 2>/dev/null; } || continue
+        grep -qE 'file_put_contents\s*\(' "$f" 2>/dev/null || continue
+        grep -qiE '\b(include|require|require_once|include_once)\s*\(' "$f" 2>/dev/null || continue
+        grep -qiF 'unlink' "$f" 2>/dev/null || continue
+        report "HIGH" "yara:RS_header_file_dropper" "$rel" "matched YARA rule RS_header_file_dropper"
+    done < "$PHPLIST"
+}
+
+# RS_pack_obfuscated_shell: "($packh and $evalfam) or (#packh >= 2 and
+# $dyncall and $req)" - the OR'd count branch trips the skip-regex.
+scan_pack_obfuscated_shell_grep_fallback() {
+    local f rel packcnt
+    while IFS= read -r -d '' f; do
+        rel="${f#"$WPROOT"/}"
+        grep -Fxq "$rel" "$VERIFIED" 2>/dev/null && continue
+        grep -qiE 'pack\s*\(\s*.{1,2}H\*.{1,2}' "$f" 2>/dev/null || continue
+        if grep -qiE '\b(eval|assert|create_function)\s*\(' "$f" 2>/dev/null; then
+            report "HIGH" "yara:RS_pack_obfuscated_shell" "$rel" "matched YARA rule RS_pack_obfuscated_shell"
+            continue
+        fi
+        packcnt="$(grep -oiE 'pack\s*\(\s*.{1,2}H\*.{1,2}' "$f" 2>/dev/null | wc -l | tr -d ' ')"
+        if [ -n "$packcnt" ] && [ "$packcnt" -ge 2 ] 2>/dev/null \
+           && grep -qE '\$[a-zA-Z_][a-zA-Z0-9_]*\s*\(\s*\$[a-zA-Z_]' "$f" 2>/dev/null \
+           && grep -qE '\$_(POST|GET|REQUEST|COOKIE)\s*\[' "$f" 2>/dev/null; then
+            report "HIGH" "yara:RS_pack_obfuscated_shell" "$rel" "matched YARA rule RS_pack_obfuscated_shell"
+        fi
+    done < "$PHPLIST"
+}
+
+# RS_php_file_manager: "any of (a,b,c,d,e) or (2 of (f1,f2))" - the "2 of"
+# quantifier trips the skip-regex.
+scan_php_file_manager_grep_fallback() {
+    local f rel n
+    while IFS= read -r -d '' f; do
+        rel="${f#"$WPROOT"/}"
+        grep -Fxq "$rel" "$VERIFIED" 2>/dev/null && continue
+        if grep -qiF 'Tiny File Manager' "$f" 2>/dev/null \
+           || grep -qiF 'CCP Programmers' "$f" 2>/dev/null \
+           || grep -qiF 'tinyfilemanager' "$f" 2>/dev/null \
+           || grep -qF 'H3K' "$f" 2>/dev/null \
+           || grep -qiF 'filemanager.php' "$f" 2>/dev/null; then
+            report "HIGH" "yara:RS_php_file_manager" "$rel" "matched YARA rule RS_php_file_manager"
+            continue
+        fi
+        n=0
+        grep -qF '$_FILES' "$f" 2>/dev/null && n=$((n+1))
+        grep -qiE 'function\s+(list_dir|scan_dir|fm_get_file_path|fm_rename|fm_download)' "$f" 2>/dev/null && n=$((n+1))
+        [ "$n" -ge 2 ] && report "HIGH" "yara:RS_php_file_manager" "$rel" "matched YARA rule RS_php_file_manager"
+    done < "$PHPLIST"
+}
+
+# RS_injected_js_executor: nested "and"/"or" combination trips the
+# skip-regex (two+ "and"s once the outer "$script and (...)" is counted).
+scan_injected_js_executor_grep_fallback() {
+    local f rel
+    while IFS= read -r -d '' f; do
+        rel="${f#"$WPROOT"/}"
+        grep -Fxq "$rel" "$VERIFIED" 2>/dev/null && continue
+        grep -qiF '<script' "$f" 2>/dev/null || continue
+        if { grep -qiE 'new\s+Function\s*\(' "$f" 2>/dev/null \
+             && { grep -qiF 'atob(' "$f" 2>/dev/null || grep -qiF 'TextDecoder' "$f" 2>/dev/null; }; } \
+           || grep -qiE '\beval\s*\(\s*(atob|unescape|decodeURIComponent)' "$f" 2>/dev/null \
+           || { grep -qiF 'atob(' "$f" 2>/dev/null && grep -qiF 'charCodeAt' "$f" 2>/dev/null \
+                && grep -qiE 'new\s+Function\s*\(' "$f" 2>/dev/null; }; then
+            report "HIGH" "yara:RS_injected_js_executor" "$rel" "matched YARA rule RS_injected_js_executor"
+        fi
+    done < "$PHPLIST"
+}
+
+# RS_malicious_htaccess_lockout: operates on .htaccess, not PHP files - its
+# own file-walk (mirrors scan_htaccess's find exactly), not $PHPLIST. "$fm
+# and ($suspected or (3-way and))" trips the skip-regex.
+scan_malicious_htaccess_lockout_grep_fallback() {
+    local f rel htlist
+    htlist="$(rs_tmp htaccess-lockout-fallback)"
+    find "$WPROOT" \( -path "$RS_KIT_DIR" -o -path "$RS_CACHE" -o -path "$RS_REPORT_DIR" \) -prune -o \
+         -type f -name '.htaccess' -print0 2>/dev/null > "$htlist"
+    while IFS= read -r -d '' f; do
+        rel="${f#"$WPROOT"/}"
+        grep -Fxq "$rel" "$VERIFIED" 2>/dev/null && continue
+        grep -qiF 'FilesMatch' "$f" 2>/dev/null || continue
+        if grep -qiE '\|\s*suspected\s*\)' "$f" 2>/dev/null \
+           || { grep -qiE 'Deny\s+from\s+all' "$f" 2>/dev/null \
+                && grep -qiE 'Allow\s+from\s+all' "$f" 2>/dev/null \
+                && grep -qiE 'FilesMatch[^>]*\.php' "$f" 2>/dev/null; }; then
+            report "HIGH" "yara:RS_malicious_htaccess_lockout" "$rel" "matched YARA rule RS_malicious_htaccess_lockout"
+        fi
+    done < "$htlist"
+}
+
+# RS_url_key_admin_login_backdoor: "$getkey and $setcookie and ($role or
+# $insert)" - three ANDed terms trips the skip-regex.
+scan_url_key_admin_login_backdoor_grep_fallback() {
+    local f rel
+    while IFS= read -r -d '' f; do
+        rel="${f#"$WPROOT"/}"
+        grep -Fxq "$rel" "$VERIFIED" 2>/dev/null && continue
+        grep -qE '\$_(GET|POST|REQUEST)\s*\[\s*.{1,2}[a-z]{1,6}.{1,2}\s*\][^;]{0,12}[!=]==?\s*.{1,2}[A-Za-z0-9]{12,}.{1,2}' "$f" 2>/dev/null || continue
+        grep -qiF 'wp_set_auth_cookie' "$f" 2>/dev/null || continue
+        { grep -qE '.{1,2}administrator.{1,2}' "$f" 2>/dev/null \
+          || grep -qiE 'wp_insert_user|wp_create_user' "$f" 2>/dev/null; } \
+            && report "HIGH" "yara:RS_url_key_admin_login_backdoor" "$rel" \
+                "matched YARA rule RS_url_key_admin_login_backdoor"
+    done < "$PHPLIST"
+}
+
+# RS_fake_cache_proxy_gateway: "$head and $fetch and ($scripttag or ($remote
+# and $hidefilter))" - three-deep and/or combination trips the skip-regex.
+scan_fake_cache_proxy_gateway_grep_fallback() {
+    local f rel
+    while IFS= read -r -d '' f; do
+        rel="${f#"$WPROOT"/}"
+        grep -Fxq "$rel" "$VERIFIED" 2>/dev/null && continue
+        grep -qiE 'add_action\s*\(\s*.{1,2}wp_head.{1,2}' "$f" 2>/dev/null || continue
+        grep -qiE '(curl_exec|wp_remote_get|file_get_contents)\s*\(' "$f" 2>/dev/null || continue
+        if grep -qiE '<script[^>]+src=.{1,2}\/[a-z-]+\/[a-z]{2,4}.{1,2}' "$f" 2>/dev/null \
+           || { grep -qiE '(gateway|proxy|cfx|c2)' "$f" 2>/dev/null \
+                && grep -qiE 'add_filter\s*\(\s*.{1,2}all_plugins.{1,2}' "$f" 2>/dev/null; }; then
+            report "HIGH" "yara:RS_fake_cache_proxy_gateway" "$rel" "matched YARA rule RS_fake_cache_proxy_gateway"
+        fi
+    done < "$PHPLIST"
+}
+
+# RS_goto_obfuscated_malware: "(#goto1 >= 2 or (...) or (#goto2 >= 3)) and
+# $payload" - the two string-counts trip the skip-regex.
+scan_goto_obfuscated_malware_grep_fallback() {
+    local f rel goto1cnt goto2cnt
+    while IFS= read -r -d '' f; do
+        rel="${f#"$WPROOT"/}"
+        grep -Fxq "$rel" "$VERIFIED" 2>/dev/null && continue
+        grep -qiE '(eval|base64_decode)\s*\(|\\x[0-9a-f]{2}' "$f" 2>/dev/null || continue
+        goto1cnt="$(grep -oE 'goto [A-Fa-f0-9]{10,}' "$f" 2>/dev/null | wc -l | tr -d ' ')"
+        goto2cnt="$(grep -oE 'goto [a-z0-9]{4,}[0-9]+;' "$f" 2>/dev/null | wc -l | tr -d ' ')"
+        if { [ -n "$goto1cnt" ] && [ "$goto1cnt" -ge 2 ] 2>/dev/null; } \
+           || { [ -n "$goto1cnt" ] && [ "$goto1cnt" -ge 1 ] 2>/dev/null \
+                && grep -qE '[A-Fa-f0-9]{10,}:' "$f" 2>/dev/null; } \
+           || { [ -n "$goto2cnt" ] && [ "$goto2cnt" -ge 3 ] 2>/dev/null; }; then
+            report "HIGH" "yara:RS_goto_obfuscated_malware" "$rel" "matched YARA rule RS_goto_obfuscated_malware"
+        fi
+    done < "$PHPLIST"
+}
+
+# RS_self_bootstrapping_backdoor: "($boot and $wpload) and ($exec or
+# ($define and ($jsonout or $errsup)))" - 3+ "and"s trip the skip-regex.
+scan_self_bootstrapping_backdoor_grep_fallback() {
+    local f rel
+    while IFS= read -r -d '' f; do
+        rel="${f#"$WPROOT"/}"
+        grep -Fxq "$rel" "$VERIFIED" 2>/dev/null && continue
+        grep -qiE 'while\s*\(\s*\$[a-z_]+\s*!==\s*dirname\s*\(\s*\$[a-z_]+\s*\)\s*\)' "$f" 2>/dev/null || continue
+        grep -qF 'wp-load.php' "$f" 2>/dev/null || continue
+        if grep -qiE '@?(system|passthru|shell_exec|eval)\s*\(\s*.{0,30}\$_(GET|POST|REQUEST)' "$f" 2>/dev/null \
+           || { grep -qE 'define\s*\(\s*.{1,2}_[A-Z_]+.{1,2}\s*,\s*\$[a-z_]+' "$f" 2>/dev/null \
+                && { grep -qiE 'json_encode[^;]*exit' "$f" 2>/dev/null \
+                     || grep -qF 'error_reporting(0)' "$f" 2>/dev/null; }; }; then
+            report "HIGH" "yara:RS_self_bootstrapping_backdoor" "$rel" \
+                "matched YARA rule RS_self_bootstrapping_backdoor"
+        fi
+    done < "$PHPLIST"
+}
+
+# RS_cookie_reassembled_superglobal_eval: "($reassemble or $implode_fn) and
+# $cookeval" - and-inside-or trips the skip-regex.
+scan_cookie_reassembled_superglobal_eval_grep_fallback() {
+    local f rel
+    while IFS= read -r -d '' f; do
+        rel="${f#"$WPROOT"/}"
+        grep -Fxq "$rel" "$VERIFIED" 2>/dev/null && continue
+        grep -qiE 'eval\s*\(\s*(base64_decode|str_rot13|gzinflate)' "$f" 2>/dev/null || continue
+        if grep -qiE '\$\{\s*.{1,2}(CO|PO|GE|RE|SE|SER).{1,2}\s*\.' "$f" 2>/dev/null \
+           || grep -qiE 'implode\s*\(\s*.{2,4}\s*,\s*array\s*\(\s*.{1,2}(file|sys|exec|eval|base)' "$f" 2>/dev/null; then
+            report "HIGH" "yara:RS_cookie_reassembled_superglobal_eval" "$rel" \
+                "matched YARA rule RS_cookie_reassembled_superglobal_eval"
         fi
     done < "$PHPLIST"
 }
@@ -4526,14 +5002,19 @@ scan_database() {
     P="${P:-wp_}"
     DBPREFIX="$P"
     if [ -z "$WPCLI" ] && [ "$HAVE_MYSQL" != "1" ]; then
-        warn "Neither WP-CLI nor mysql client found: skipping database scan."
-        report "WARN" "db" "-" "database scan skipped (no wp-cli/mysql)"
+        # RATSWEEPR-013/R1: was "WARN", not "check-incomplete" - every
+        # db-* check (injected content, option hijacks, cron, users) never
+        # ran and the run could still print a clean verdict.
+        check_incomplete "db" "database scan skipped entirely - neither WP-CLI nor mysql client is available"
         return
     fi
 
     # sanity check connectivity
     if ! db_query "SELECT 1" | grep -q 1; then
-        warn "Could not connect to the database. Skipping DB scan."
+        # RATSWEEPR-013/R1: this had NO report() call at all - a connection
+        # failure was invisible to the .report file and to the verdict,
+        # the one fully silent path the 013 review found.
+        check_incomplete "db" "could not connect to the database (check DB_HOST/DB_NAME/DB_USER/DB_PASSWORD in wp-config.php) - database scan skipped entirely"
         return
     fi
 
@@ -5768,6 +6249,23 @@ run_scan() {
     rs_timed scan_rest_backdoor_grep_fallback
     rs_timed scan_secret_gated_exec_grep_fallback
     rs_timed scan_compress_zlib_grep_fallback
+    rs_timed scan_self_hiding_plugin_grep_fallback
+    rs_timed scan_php_in_disguise_grep_fallback
+    rs_timed scan_command_exec_fallback_chain_grep_fallback
+    rs_timed scan_globals_flood_backdoor_grep_fallback
+    rs_timed scan_header_dynamic_call_backdoor_grep_fallback
+    rs_timed scan_cookie_dynamic_include_backdoor_grep_fallback
+    rs_timed scan_cookie_rot13_base64_dropper_grep_fallback
+    rs_timed scan_header_file_dropper_grep_fallback
+    rs_timed scan_pack_obfuscated_shell_grep_fallback
+    rs_timed scan_php_file_manager_grep_fallback
+    rs_timed scan_injected_js_executor_grep_fallback
+    rs_timed scan_malicious_htaccess_lockout_grep_fallback
+    rs_timed scan_url_key_admin_login_backdoor_grep_fallback
+    rs_timed scan_fake_cache_proxy_gateway_grep_fallback
+    rs_timed scan_goto_obfuscated_malware_grep_fallback
+    rs_timed scan_self_bootstrapping_backdoor_grep_fallback
+    rs_timed scan_cookie_reassembled_superglobal_eval_grep_fallback
     rs_timed scan_heuristics
     rs_timed scan_class_iocs
     rs_timed scan_external_script_enqueue
@@ -5925,6 +6423,18 @@ run_scan() {
     say "  Download the report and send it to hello@ratsweepr.com"
     say "  Cleanup is available in the RatSweepr Cleanup Kit or Done-For-You at https://ratsweepr.com"
     say "======================================================="
+    # RATSWEEPR-013/R1: `scan` used to always fall off the end with
+    # whatever exit status the last internal command happened to leave
+    # (effectively always 0) - a script watching the exit code could not
+    # tell CLEAN from INCOMPLETE. Mirrors scan-all's existing worst-code
+    # scheme exactly, so one convention covers both commands.
+    case "$verdict_str" in
+        CLEAN)       return 0 ;;
+        SUSPICIOUS)  return 1 ;;
+        COMPROMISED) return 2 ;;
+        INCOMPLETE)  return 3 ;;
+        *)           return 0 ;;
+    esac
 }
 
 # ======================= SHARE / HELP (free edition) ==========================
@@ -6292,6 +6802,37 @@ selftest() {
     rm -f "$dir"; mkdir -p "$dir" || die "selftest: could not create a scratch directory"
     local fail=0 f
 
+    # RATSWEEPR-013/R4: load_signatures() must NOT rewrite iocs.conf on a
+    # second call when nothing changed (the free edition's old [0-9.]*
+    # version regex truncated "X.Y.Z-free" to "X.Y.Z", never equal to
+    # $RS_VERSION, so it rewrote the file every single run). Append a
+    # marker after the first write and call load_signatures again - a
+    # wrongful rewrite truncates the file via "> iocs.conf" and wipes the
+    # marker; a correct no-op skip leaves it in place.
+    # load_signatures() sets PATTERNS_FILE/ALLOWLIST_FILE/IOCS_FILE/HDB_FILE
+    # as plain (non-local) globals derived from RS_SIG_DIR, so pointing it
+    # at a scratch dir leaves those dangling at deleted paths once that dir
+    # is removed below - save and restore all five explicitly, or every
+    # suppression-classifier test after this one in this same run starts
+    # failing to open files it needs (confirmed: _rs_is_wordfence_waf_
+    # bootstrap_legit's WAFBOOTSTRAP lookup against $PATTERNS_FILE).
+    local real_sigdir="$RS_SIG_DIR" real_patterns="${PATTERNS_FILE:-}" \
+          real_allow="${ALLOWLIST_FILE:-}" real_iocs="${IOCS_FILE:-}" real_hdb="${HDB_FILE:-}"
+    local sigtestdir; sigtestdir="$(rs_tmp selftest-sigs)"
+    rm -rf "$sigtestdir"; mkdir -p "$sigtestdir"
+    RS_SIG_DIR="$sigtestdir"
+    load_signatures >/dev/null 2>&1
+    printf '# selftest-marker-%s\n' "$$" >> "$RS_SIG_DIR/iocs.conf"
+    load_signatures >/dev/null 2>&1
+    if grep -q "selftest-marker-$$" "$sigtestdir/iocs.conf" 2>/dev/null; then
+        ok "selftest: load_signatures does not rewrite iocs.conf on a second call with nothing changed"
+    else
+        bad "selftest FAIL: load_signatures rewrote iocs.conf on a second call even though nothing changed"; fail=1
+    fi
+    rm -rf "$sigtestdir"
+    RS_SIG_DIR="$real_sigdir"; PATTERNS_FILE="$real_patterns"
+    ALLOWLIST_FILE="$real_allow"; IOCS_FILE="$real_iocs"; HDB_FILE="$real_hdb"
+
     info "Running suppression-classifier regression corpus..."
 
     # --- _rs_is_data_only_php: must stay HIGH (RATSWEEPR-010 repro cases
@@ -6477,6 +7018,166 @@ selftest() {
         ok "selftest: _rs_is_wordfence_waf_bootstrap_legit correctly rejected the bootstrap + an appended // ?><?= trick"
     fi
 
+    # --- RATSWEEPR-013/R2: one must-detect fixture per newly covered YARA
+    #     rule's grep fallback (the 17 rules the built-in matcher's
+    #     condition-skip regex bails on). These fallbacks run
+    #     UNCONDITIONALLY during a real scan regardless of engine, so this
+    #     just verifies each one's own logic fires on its fixture - RS_
+    #     FORCE_NATIVE isn't needed for THESE (they never touch the
+    #     engine), but is honored by ensure_yara_engine for anyone testing
+    #     the native_yara()/engine SELECTION path by hand. report() is
+    #     shadowed to a scratch file for this block only, then restored -
+    #     selftest never runs a real scan and must not pollute $REPORT. ---
+    info "Running YARA grep-fallback regression corpus (RS_FORCE_NATIVE path)..."
+    local yfdir; yfdir="$dir/yara-fallback"
+    mkdir -p "$yfdir/wp-content"
+    local WPROOT="$yfdir" VERIFIED PHPLIST yfreport
+    VERIFIED="$(rs_tmp selftest-yf-verified)"; : > "$VERIFIED"
+    PHPLIST="$(rs_tmp selftest-yf-phplist)"
+    yfreport="$(rs_tmp selftest-yf-report)"; : > "$yfreport"
+    report() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >> "$yfreport"; }
+
+    printf '%s\n' '<?php' > "$yfdir/wp-content/y1.php"
+    printf '%s\n' 'add_filter("all_plugins", function($p){ unset($p[plugin_basename(__FILE__)]); return $p; });' >> "$yfdir/wp-content/y1.php"
+    printf 'GIF87a<?php placeholder_call(); ?>' > "$yfdir/wp-content/y2.php"
+    printf '%s\n' '<?php $x = "disable_functions"; shell_exec($a); system($b);' > "$yfdir/wp-content/y3.php"
+    { printf '%s\n' '<?php'; for yi in $(seq 1 55); do printf '$GLOBALS["v%d"]=1;\n' "$yi"; done; printf 'eval($x);\n'; } > "$yfdir/wp-content/y4.php"
+    printf '%s\n' '<?php getallheaders(); $x=$_HEADERS["x"]();' > "$yfdir/wp-content/y5.php"
+    printf '%s\n' '<?php $c=$_COOKIE; $f=$arr[0](); include($f);' > "$yfdir/wp-content/y6.php"
+    printf '%s\n' '<?php $x=base64_decode(str_rot13($_COOKIE["x"])); file_put_contents("t.php",$x);' > "$yfdir/wp-content/y7.php"
+    printf '%s\n' '<?php getallheaders(); file_put_contents("t.php",$x); include("t.php"); unlink("t.php");' > "$yfdir/wp-content/y8.php"
+    printf "%s\n" "<?php \$fn=pack('H*',\$h); eval(\$fn);" > "$yfdir/wp-content/y9.php"
+    printf '%s\n' '<?php // Tiny File Manager' > "$yfdir/wp-content/y10.php"
+    printf '%s\n' '<?php echo "<script>var f=new Function(atob(0));f();</script>";' > "$yfdir/wp-content/y11.php"
+    mkdir -p "$yfdir/wp-content/uploads"
+    printf '%s\n' '<FilesMatch ".(php|suspected)$">' > "$yfdir/.htaccess"
+    printf '%s\n' 'Deny from all' >> "$yfdir/.htaccess"
+    printf '%s\n' '</FilesMatch>' >> "$yfdir/.htaccess"
+    printf "%s\n" "<?php if(\$_GET['xk']==='AbCdEf123456789') { wp_set_auth_cookie(1); \$role='administrator'; }" > "$yfdir/wp-content/y13.php"
+    {
+        printf '%s\n' '<?php'
+        printf '%s\n' 'add_action("wp_head", function(){'
+        printf '%s\n' '    curl_exec($ch);'
+        printf '%s\n' '    echo "<script src=\"/ab/cd\"></script>";'
+        printf '%s\n' '});'
+    } > "$yfdir/wp-content/y14.php"
+    { printf '%s\n' '<?php'; printf '%s\n' 'goto a1b2c3d4e5;'; printf '%s\n' 'goto f6a7b8c9d0;'; \
+      printf '%s\n' 'a1b2c3d4e5:'; printf '%s\n' 'eval($x);'; } > "$yfdir/wp-content/y15.php"
+    printf '%s\n' '<?php' > "$yfdir/wp-content/y16.php"
+    printf '%s\n' 'while ($dir !== dirname($dir)) { $dir = dirname($dir); }' >> "$yfdir/wp-content/y16.php"
+    printf '%s\n' 'require $dir."/wp-load.php";' >> "$yfdir/wp-content/y16.php"
+    printf '%s\n' 'system(/*x*/$_GET["c"]);' >> "$yfdir/wp-content/y16.php"
+    {
+        printf '%s\n' '<?php'
+        printf '%s\n' '$x = ${"_CO"."OKIE"};'
+        printf '%s\n' 'eval(base64_decode($x));'
+    } > "$yfdir/wp-content/y17.php"
+
+    find "$yfdir" -type f \( -name '*.php' -o -name '*.phtml' \) -print0 > "$PHPLIST"
+    scan_self_hiding_plugin_grep_fallback
+    scan_php_in_disguise_grep_fallback
+    scan_command_exec_fallback_chain_grep_fallback
+    scan_globals_flood_backdoor_grep_fallback
+    scan_header_dynamic_call_backdoor_grep_fallback
+    scan_cookie_dynamic_include_backdoor_grep_fallback
+    scan_cookie_rot13_base64_dropper_grep_fallback
+    scan_header_file_dropper_grep_fallback
+    scan_pack_obfuscated_shell_grep_fallback
+    scan_php_file_manager_grep_fallback
+    scan_injected_js_executor_grep_fallback
+    scan_malicious_htaccess_lockout_grep_fallback
+    scan_url_key_admin_login_backdoor_grep_fallback
+    scan_fake_cache_proxy_gateway_grep_fallback
+    scan_goto_obfuscated_malware_grep_fallback
+    scan_self_bootstrapping_backdoor_grep_fallback
+    scan_cookie_reassembled_superglobal_eval_grep_fallback
+
+    report() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >> "$REPORT"; }
+
+    local yfrule
+    for yfrule in RS_self_hiding_plugin RS_php_in_disguise RS_command_exec_fallback_chain \
+                  RS_globals_flood_backdoor RS_header_dynamic_call_backdoor \
+                  RS_cookie_dynamic_include_backdoor RS_cookie_rot13_base64_dropper \
+                  RS_header_file_dropper RS_pack_obfuscated_shell RS_php_file_manager \
+                  RS_injected_js_executor RS_malicious_htaccess_lockout \
+                  RS_url_key_admin_login_backdoor RS_fake_cache_proxy_gateway \
+                  RS_goto_obfuscated_malware RS_self_bootstrapping_backdoor \
+                  RS_cookie_reassembled_superglobal_eval; do
+        if grep -q "yara:$yfrule"$'\t' "$yfreport" 2>/dev/null; then
+            ok "selftest: $yfrule grep-fallback correctly detected its must-detect fixture"
+        else
+            bad "selftest FAIL: $yfrule grep-fallback did not fire on its must-detect fixture"; fail=1
+        fi
+    done
+
+    # --- RATSWEEPR-013/R6: bare-CR must-detect fixtures for the 4
+    #     detection-only checks routed through _rs_crlf2lf. LF/CRLF
+    #     fixtures for these same checks are unchanged (none existed
+    #     before; these are new, bare-CR only, confirming the fix). ---
+    local crdir; crdir="$dir/cr-detect"
+    mkdir -p "$crdir/wp-content/plugins/crplugin"
+    local CR; CR="$(printf '\r')"
+
+    # 1. wpconfig_flagged_lines: a bare-CR wp-config.php with a rogue
+    #    include must still be flagged (the "^"-anchored match is the one
+    #    that could genuinely be blinded by a missing "\n").
+    printf '%s' "<?php${CR}require('/tmp/rogue.php');${CR}define('DB_NAME','x');${CR}" > "$crdir/wp-config.php"
+    local WPROOT="$crdir"
+    if wpconfig_flagged_lines | grep -q 'wp-config-rogue-include'; then
+        ok "selftest: wpconfig_flagged_lines correctly caught a rogue include in a bare-CR wp-config.php"
+    else
+        bad "selftest FAIL: wpconfig_flagged_lines missed a rogue include hidden by bare-CR line endings"; fail=1
+    fi
+
+    # 2. _rs_is_appended_after_class: a bare-CR file with a closing brace
+    #    followed by >40 lines of which >10 are add_action/add_filter.
+    {
+        printf '%s' "<?php${CR}class X {${CR}}${CR}"
+        local ai
+        for ai in $(seq 1 50); do printf '%s' "add_action('h${ai}','f${ai}');${CR}"; done
+    } > "$crdir/wp-content/plugins/crplugin/appended.php"
+    if _rs_is_appended_after_class "$crdir/wp-content/plugins/crplugin/appended.php"; then
+        ok "selftest: _rs_is_appended_after_class correctly caught appended hooks in a bare-CR file"
+    else
+        bad "selftest FAIL: _rs_is_appended_after_class missed appended hooks hidden by bare-CR line endings"; fail=1
+    fi
+
+    # 3. scan_plugin_header_mismatch: a bare-CR main plugin file claiming
+    #    Author: WordPress under a slug this script doesn't recognize.
+    printf '%s' "<?php${CR}/**${CR} * Plugin Name: CR Plugin${CR} * Author: WordPress${CR} */${CR}" \
+        > "$crdir/wp-content/plugins/crplugin/crplugin.php"
+    local VERIFIED PATTERNS_FILE crreport
+    VERIFIED="$(rs_tmp selftest-cr-verified)"; : > "$VERIFIED"
+    PATTERNS_FILE="$(rs_tmp selftest-cr-patterns)"; : > "$PATTERNS_FILE"
+    crreport="$(rs_tmp selftest-cr-report)"; : > "$crreport"
+    report() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >> "$crreport"; }
+    scan_plugin_header_mismatch
+    if grep -q $'\t''plugin-header-mismatch'$'\t' "$crreport" 2>/dev/null; then
+        ok "selftest: scan_plugin_header_mismatch correctly read a bare-CR plugin header"
+    else
+        bad "selftest FAIL: scan_plugin_header_mismatch missed a header hidden by bare-CR line endings"; fail=1
+    fi
+
+    # 4. scan_payload_containers: a bare-CR file whose only "line" (by \n)
+    #    is a >50KB run of base64-alphabet characters starting with the
+    #    gzip-in-base64 magic "H4sI" - must still be measured as one long
+    #    line, not hidden inside what looks like many short ones.
+    mkdir -p "$crdir/wp-content/uploads"
+    {
+        printf 'H4sI'
+        printf 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefgh%.0s' $(seq 1 1500)
+        printf '%s' "${CR}placeholder_call();${CR}"
+    } > "$crdir/wp-content/uploads/payload.dat"
+    report() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >> "$crreport"; }
+    : > "$crreport"
+    scan_payload_containers
+    if grep -q $'\t''payload-container'$'\t' "$crreport" 2>/dev/null; then
+        ok "selftest: scan_payload_containers correctly measured a bare-CR file's long line"
+    else
+        bad "selftest FAIL: scan_payload_containers missed a long line hidden by bare-CR line endings"; fail=1
+    fi
+    report() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" >> "$REPORT"; }
+
     rm -rf "$dir"
     if [ "$fail" = "1" ]; then
         bad "selftest: FAILED - one or more suppression classifiers wrongly downgraded a must-stay-HIGH fixture"
@@ -6493,6 +7194,12 @@ RatSweepr Free - read-only WordPress malware scanner
 Usage (run from the WordPress root, where wp-config.php lives):
   ratsweepr.sh                  interactive menu
   ratsweepr.sh scan             full read-only scan -> report
+                                 Exit codes: 0 NO KNOWN MALWARE FOUND, 1 NEEDS
+                                 REVIEW, 2 COMPROMISED, 3 SCAN INCOMPLETE (a
+                                 required check - DB scan, core/plugin
+                                 checksums, YARA coverage - did not fully
+                                 run; takes priority over the others, same
+                                 scheme as scan-all below)
   ratsweepr.sh scan --since 2026-07-01   also list DB content modified since a date
   ratsweepr.sh scan --report-dir DIR     write report to DIR (default: $HOME/ratsweepr-reports)
   ratsweepr.sh scan --known-user LOGIN_OR_EMAIL   suppress user triage for this account (repeatable)
@@ -6585,7 +7292,7 @@ setup_report_paths
 
 case "$cmd" in
     menu)            main_menu;;
-    scan)            update_signatures; run_scan;;
+    scan)            update_signatures; run_scan; exit $?;;
     scan-all)        update_signatures; scan_all "$@";;
     update-sigs)     update_signatures;;
     share-report)    share_report;;
